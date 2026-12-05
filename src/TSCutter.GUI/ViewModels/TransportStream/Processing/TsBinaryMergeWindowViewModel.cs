@@ -710,6 +710,7 @@ public partial class TsBinaryMergeWindowViewModel : ViewModelBase, IModalDialogV
             TsBinaryMergeErrorCode.AnalysisRequired => strings.String_TsBinaryMerge_Error_AnalysisRequired,
             TsBinaryMergeErrorCode.AnalysisSourceMismatch => strings.String_TsBinaryMerge_Error_AnalysisSourceMismatch,
             TsBinaryMergeErrorCode.UnmatchedJoin => strings.String_TsBinaryMerge_Error_UnmatchedJoin,
+            TsBinaryMergeErrorCode.PidRemapIncomplete => strings.String_TsBinaryMerge_Error_PidRemapIncomplete,
             _ => exception.Message
         };
         return mergeException.Arguments.Length > 0

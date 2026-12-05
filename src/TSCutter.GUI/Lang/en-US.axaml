@@ -1041,6 +1041,7 @@
     <x:String x:Key="String.TsBinaryMerge.Error.AnalysisRequired">Analyze overlaps before output.</x:String>
     <x:String x:Key="String.TsBinaryMerge.Error.AnalysisSourceMismatch">The file list or a source file changed after analysis. Analyze the overlaps again.</x:String>
     <x:String x:Key="String.TsBinaryMerge.Error.UnmatchedJoin">One or more joins have no reliable overlap. Enable direct append for unmatched files or change the file order.</x:String>
+    <x:String x:Key="String.TsBinaryMerge.Error.PidRemapIncomplete">Some joins do not have a complete PID mapping, so the output program layout cannot be kept consistent. Analyze the overlaps again.</x:String>
     <x:String x:Key="String.TsPacketViewer.Title">TS Packet Viewer</x:String>
     <x:String x:Key="String.TsPacketViewer.OpenFile">Open TS file in packet viewer</x:String>
     <x:String x:Key="String.TsPacketViewer.File">File:</x:String>

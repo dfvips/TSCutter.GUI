@@ -1041,6 +1041,7 @@
     <x:String x:Key="String.TsBinaryMerge.Error.AnalysisRequired">輸出前請先分析重疊區域。</x:String>
     <x:String x:Key="String.TsBinaryMerge.Error.AnalysisSourceMismatch">分析後檔案清單或來源檔案發生變化，請重新分析重疊區域。</x:String>
     <x:String x:Key="String.TsBinaryMerge.Error.UnmatchedJoin">部分接縫沒有可靠重疊。請允許未比對檔案直接附加，或調整檔案順序。</x:String>
+    <x:String x:Key="String.TsBinaryMerge.Error.PidRemapIncomplete">部分接縫的 PID 映射不完整，無法保證輸出節目表一致。請重新分析重疊區域。</x:String>
     <x:String x:Key="String.TsPacketViewer.Title">TS 封包檢視器</x:String>
     <x:String x:Key="String.TsPacketViewer.OpenFile">開啟要檢視封包的 TS 檔案</x:String>
     <x:String x:Key="String.TsPacketViewer.File">檔案：</x:String>

@@ -93,7 +93,8 @@ internal enum TsBinaryMergeErrorCode
     OutputMatchesSource,
     AnalysisRequired,
     AnalysisSourceMismatch,
-    UnmatchedJoin
+    UnmatchedJoin,
+    PidRemapIncomplete
 }
 
 internal sealed class TsBinaryMergeException(

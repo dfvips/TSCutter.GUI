@@ -275,39 +275,83 @@ internal sealed class TsBinaryMergeService
         var ptsCorrections = new long[sourcePaths.Count];
         if (analysis is not null)
         {
+            var joinsBySource = analysis.Joins.ToDictionary(join => join.SourceIndex);
             foreach (var join in analysis.Joins)
-            {
                 appendOffsets[join.SourceIndex] = join.HasReliableOverlap ? join.AppendOffset : 0;
-                if (!join.HasReliableOverlap || join.SourcePidMap is not { Count: > 0 } sourceMap)
+
+            // 按源顺序解析映射。逐字节重叠不携带 PID 映射信息，但它证明当前
+            // 文件仍使用前一文件的原始 PID 布局；当前一文件已被重映射时，后面的
+            // 文件必须继承同一份映射，否则输出会重新混入旧节目表。
+            for (var sourceIndex = 1; sourceIndex < snapshots.Count; sourceIndex++)
+            {
+                if (!joinsBySource.TryGetValue(sourceIndex, out var join) ||
+                    !join.HasReliableOverlap)
                     continue;
 
-                var composed = new Dictionary<int, int>(sourceMap);
                 var previousIndex = join.PreviousSourceIndex;
                 var previousMap = previousIndex >= 0 && previousIndex < pidMaps.Length
                     ? pidMaps[previousIndex]
                     : null;
-                if (previousMap is not null)
+                var previousPcrCorrection = previousIndex > 0 &&
+                                            previousIndex < pcrCorrections.Length
+                    ? pcrCorrections[previousIndex]
+                    : 0;
+                var previousPtsCorrection = previousIndex > 0 &&
+                                            previousIndex < ptsCorrections.Length
+                    ? ptsCorrections[previousIndex]
+                    : 0;
+
+                if (join.SourcePidMap is { Count: > 0 } sourceMap)
                 {
-                    // 多文件链式合并时，把当前文件先映射到前一文件，再映射到输出布局。
-                    var chained = new Dictionary<int, int>(composed.Count);
-                    foreach (var (sourcePid, previousPid) in composed)
+                    var composed = new Dictionary<int, int>(sourceMap);
+                    if (previousMap is not null)
                     {
-                        if (previousMap.TryGetValue(previousPid, out var outputPid))
-                            chained[sourcePid] = outputPid;
+                        // 当前文件先映射到前一文件，再映射到输出布局。
+                        var chained = new Dictionary<int, int>(composed.Count);
+                        foreach (var (sourcePid, previousPid) in composed)
+                        {
+                            if (previousMap.TryGetValue(previousPid, out var outputPid))
+                                chained[sourcePid] = outputPid;
+                        }
+                        composed = chained;
                     }
-                    composed = chained;
+                    if (composed.Count == 0)
+                        continue;
+                    pidMaps[sourceIndex] = composed;
+                    pcrCorrections[sourceIndex] =
+                        join.PcrCorrection90k + previousPcrCorrection;
+                    ptsCorrections[sourceIndex] =
+                        join.PtsCorrection90k + previousPtsCorrection;
                 }
-                if (composed.Count == 0)
-                    continue;
-                pidMaps[join.SourceIndex] = composed;
-                pcrCorrections[join.SourceIndex] = join.PcrCorrection90k +
-                    (previousIndex > 0 && previousIndex < pcrCorrections.Length
-                        ? pcrCorrections[previousIndex]
-                        : 0);
-                ptsCorrections[join.SourceIndex] = join.PtsCorrection90k +
-                    (previousIndex > 0 && previousIndex < ptsCorrections.Length
-                        ? ptsCorrections[previousIndex]
-                        : 0);
+                else if (previousMap is not null)
+                {
+                    pidMaps[sourceIndex] = new Dictionary<int, int>(previousMap);
+                    pcrCorrections[sourceIndex] = previousPcrCorrection;
+                    ptsCorrections[sourceIndex] = previousPtsCorrection;
+                }
+            }
+
+            // 一旦某个接缝把 PID 重映射到首个文件的布局，之后所有可靠接缝都必须
+            // 能落到同一布局；否则输出会重新混入旧节目的 PID 和 PSI。
+            var firstRemapIndex = analysis.Joins
+                .Where(join => join.RequiresPidRemap && !join.IsFullyContained)
+                .Select(join => join.SourceIndex)
+                .DefaultIfEmpty(int.MaxValue)
+                .Min();
+            if (firstRemapIndex != int.MaxValue)
+            {
+                for (var sourceIndex = firstRemapIndex;
+                     sourceIndex < snapshots.Count;
+                     sourceIndex++)
+                {
+                    if (!joinsBySource.TryGetValue(sourceIndex, out var join) ||
+                        !join.HasReliableOverlap ||
+                        join.IsFullyContained)
+                        continue;
+                    if (pidMaps[sourceIndex] is null)
+                        throw new TsBinaryMergeException(
+                            TsBinaryMergeErrorCode.PidRemapIncomplete);
+                }
             }
         }
 

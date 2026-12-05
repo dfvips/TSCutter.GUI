@@ -95,6 +95,81 @@ public sealed class TsBinaryMergePidRemapTests
     }
 
     [Fact]
+    public async Task ContentOverlapCarriesPidMapAcrossLaterByteIdenticalJoins()
+    {
+        var directory = CreateTemporaryDirectory();
+        try
+        {
+            var livePath = Path.Combine(directory, "live.ts");
+            var replayPath = Path.Combine(directory, "replay.ts");
+            var replayContinuationPath = Path.Combine(directory, "replay-continuation.ts");
+            var outputPath = Path.Combine(directory, "merged.ts");
+            var liveLayout = new SourceLayout(0x01FF, 0x0202, 0x007B, 0, 0, 7);
+            var replayLayout = new SourceLayout(0x1022, 0x1023, 0x1020, 5, 9, 11);
+
+            var live = BuildFile(0, 4_000, 100_000, liveLayout, out _);
+            var replay = BuildFile(2_500, 5_000, 190_000, replayLayout, out var replayMeta);
+
+            // 第三个文件模拟同一回放的后续分段：开头就是 B 中 4500 处的媒体包，
+            // 没有新的 PSI，因此与 B 的尾部逐字节连续（含连续计数器）。
+            var replayItems = EnumerateMedia(2_500, 5_000, 190_000).ToArray();
+            var continuationStartIndex = Array.FindIndex(
+                replayItems, item => item.LogicalIndex == 4_500);
+            var continuationOffset = replayMeta.MediaOffsets[continuationStartIndex];
+            var continuationPrefix = replay.AsSpan(continuationOffset).ToArray();
+            var prefixContinuity = ReadLastContinuity(continuationPrefix);
+            var replayContinuation = continuationPrefix
+                .Concat(BuildContinuation(
+                    5_000, 6_500, 190_000, replayLayout,
+                    prefixContinuity[replayLayout.VideoPid],
+                    prefixContinuity[replayLayout.AudioPid]))
+                .ToArray();
+
+            await File.WriteAllBytesAsync(livePath, live);
+            await File.WriteAllBytesAsync(replayPath, replay);
+            await File.WriteAllBytesAsync(replayContinuationPath, replayContinuation);
+
+            var service = new TsBinaryMergeService();
+            var analysis = await service.AnalyzeOverlapsAsync(
+                [livePath, replayPath, replayContinuationPath],
+                8_000L * PacketSize,
+                mode: TsBinaryMergeMode.ContentOverlap);
+
+            Assert.Equal(2, analysis.Joins.Count);
+            Assert.All(analysis.Joins, join => Assert.True(join.HasReliableOverlap));
+            Assert.NotNull(analysis.Joins[0].SourcePidMap);
+            // 第二个接缝是逐字节匹配，本身不携带 PID 映射；应由合并阶段继承。
+            Assert.Null(analysis.Joins[1].SourcePidMap);
+
+            await service.MergeAsync(
+                [livePath, replayPath, replayContinuationPath], outputPath, analysis, false);
+            var merged = await File.ReadAllBytesAsync(outputPath);
+            Assert.Equal(live, merged.Take(live.Length).ToArray());
+
+            var actual = ReadMediaPackets(merged.AsSpan(live.Length));
+            var expected = EnumerateMedia(4_000, 6_500, 100_000).ToArray();
+            Assert.Equal(expected.Length, actual.Count);
+            for (var index = 0; index < expected.Length; index++)
+            {
+                var item = expected[index];
+                var packet = actual[index];
+                Assert.Equal(item.IsVideo ? liveLayout.VideoPid : liveLayout.AudioPid, packet.Pid);
+                Assert.Equal(item.Es, packet.Es);
+                if (item.PayloadStart)
+                    Assert.Equal(item.Pts, packet.Pts);
+                Assert.Equal(item.Pcr, packet.Pcr);
+            }
+
+            Assert.DoesNotContain(actual, packet =>
+                packet.Pid is 0x1020 or 0x1022 or 0x1023);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
     public async Task ContentOverlapRejectsDifferentPidWithoutMatchingMediaBytes()
     {
         var directory = CreateTemporaryDirectory();
@@ -220,6 +295,29 @@ public sealed class TsBinaryMergePidRemapTests
             PsiBytesAfterCut = psiAfterCut,
             MediaOffsets = mediaOffsets
         };
+        return bytes.ToArray();
+    }
+
+    private static byte[] BuildContinuation(
+        int logicalStart,
+        int logicalEnd,
+        long ptsBase,
+        SourceLayout layout,
+        int videoContinuity,
+        int audioContinuity)
+    {
+        var continuity = new int[0x2000];
+        continuity[layout.VideoPid] = videoContinuity;
+        continuity[layout.AudioPid] = audioContinuity;
+        var bytes = new List<byte>();
+        foreach (var item in EnumerateMedia(logicalStart, logicalEnd, ptsBase))
+        {
+            var pid = item.IsVideo ? layout.VideoPid : layout.AudioPid;
+            bytes.AddRange(BuildMediaPacket(item, layout, continuity[pid]));
+            continuity[pid] = (continuity[pid] + 1) & 0x0F;
+            if (item.LogicalIndex % layout.NullEvery == 0)
+                bytes.AddRange(BuildNullPacket());
+        }
         return bytes.ToArray();
     }
 

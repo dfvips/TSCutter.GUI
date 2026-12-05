@@ -971,7 +971,7 @@
     <x:String x:Key="String.TsBinaryMerge.Mode.Overlap">严格二进制重叠合并</x:String>
     <x:String x:Key="String.TsBinaryMerge.Mode.OverlapHint">前一文件尾部必须与后一文件开头逐字节相同。&#10;分析确认后只保留一份重叠内容。</x:String>
     <x:String x:Key="String.TsBinaryMerge.Mode.ContentOverlap">同源录制内容合并</x:String>
-    <x:String x:Key="String.TsBinaryMerge.Mode.ContentOverlapHint">适合同一源的多份重叠录制。&#10;忽略连续计数器差异，逐包验证重叠并接续计数器。&#10;包顺序或载荷不同则不自动裁剪。</x:String>
+    <x:String x:Key="String.TsBinaryMerge.Mode.ContentOverlapHint">适合同一源的多份重叠录制。&#10;忽略连续计数器、空包和 PID 差异，逐包验证媒体负载并接续时间戳。&#10;包顺序或媒体负载不同则不自动裁剪。</x:String>
     <x:String x:Key="String.TsBinaryMerge.MaximumSearch">最大重叠搜索范围：</x:String>
     <x:String x:Key="String.TsBinaryMerge.AppendUnmatched">未找到可靠重叠时直接追加</x:String>
     <x:String x:Key="String.TsBinaryMerge.AppendUnmatchedHint">默认关闭，避免不确定的匹配结果被静默裁剪或拼接。</x:String>
@@ -1028,6 +1028,7 @@
     <x:String x:Key="String.TsBinaryMerge.Row.Unmatched">未找到可靠重叠</x:String>
     <x:String x:Key="String.TsBinaryMerge.Row.Duplicate">已被完整覆盖，不写入</x:String>
     <x:String x:Key="String.TsBinaryMerge.Row.Matched">与 {0} 匹配</x:String>
+    <x:String x:Key="String.TsBinaryMerge.Row.MatchedRemapped">与 {0} 匹配（已重映射 PID）</x:String>
     <x:String x:Key="String.TsBinaryMerge.Value.NotFound">未找到</x:String>
     <x:String x:Key="String.TsBinaryMerge.Value.Skipped">不写入</x:String>
     <x:String x:Key="String.TsBinaryMerge.Value.WriteRange">{0} – {1}</x:String>

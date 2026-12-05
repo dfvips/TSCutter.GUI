@@ -69,7 +69,7 @@ Keyframe-mode MP4/MKV exports rewrite the container and timestamps. Smart cut su
 | **Multi-source Repair** | Repair damaged regions using compatible recordings of the same feed. |
 | **Timeline Repair** | Check clock and timestamp jumps and correct them where possible. |
 | **ES Extractor / Raw Stream Cutter** | Extract elementary streams or original byte and packet ranges. |
-| **Binary Merge** | Join segments in order and remove matching overlaps. |
+| **Binary Merge** | Join segments in order and remove matching overlaps, including same-source live/replay recordings with different PIDs or null padding. |
 
 Cut TS/M2TS, remux MP4/MOV and MKV/WebM, and preview other video formats supported by FFmpeg. Supported TS packet sizes vary by tool; see the [user guide](docs/USAGE.md#ts-tools-and-packet-layouts).
 

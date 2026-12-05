@@ -971,7 +971,7 @@
     <x:String x:Key="String.TsBinaryMerge.Mode.Overlap">Exact binary overlap merge</x:String>
     <x:String x:Key="String.TsBinaryMerge.Mode.OverlapHint">The end of one file must match the start of the next byte for byte.&#10;After analysis verifies the overlap, keep only one copy.</x:String>
     <x:String x:Key="String.TsBinaryMerge.Mode.ContentOverlap">Same-source recording merge</x:String>
-    <x:String x:Key="String.TsBinaryMerge.Mode.ContentOverlapHint">For overlapping recordings of the same source.&#10;Verify TS packets while ignoring continuity counter differences, then continue the counters across joins.&#10;Different packet order or payload is not trimmed automatically.</x:String>
+    <x:String x:Key="String.TsBinaryMerge.Mode.ContentOverlapHint">For overlapping recordings of the same source.&#10;Ignore continuity counter, null packet and PID differences, verify media payloads and continue timestamps across joins.&#10;Different packet order or media payload is not trimmed automatically.</x:String>
     <x:String x:Key="String.TsBinaryMerge.MaximumSearch">Maximum overlap search:</x:String>
     <x:String x:Key="String.TsBinaryMerge.AppendUnmatched">Directly append files with no reliable overlap</x:String>
     <x:String x:Key="String.TsBinaryMerge.AppendUnmatchedHint">Disabled by default to prevent uncertain overlap detection from silently removing or joining data.</x:String>
@@ -1028,6 +1028,7 @@
     <x:String x:Key="String.TsBinaryMerge.Row.Unmatched">No reliable overlap</x:String>
     <x:String x:Key="String.TsBinaryMerge.Row.Duplicate">Fully covered; skipped</x:String>
     <x:String x:Key="String.TsBinaryMerge.Row.Matched">Matched with {0}</x:String>
+    <x:String x:Key="String.TsBinaryMerge.Row.MatchedRemapped">Matched with {0} (PIDs remapped)</x:String>
     <x:String x:Key="String.TsBinaryMerge.Value.NotFound">Not found</x:String>
     <x:String x:Key="String.TsBinaryMerge.Value.Skipped">Not written</x:String>
     <x:String x:Key="String.TsBinaryMerge.Value.WriteRange">{0} – {1}</x:String>

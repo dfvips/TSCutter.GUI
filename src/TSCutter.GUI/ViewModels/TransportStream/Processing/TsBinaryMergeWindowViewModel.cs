@@ -592,7 +592,9 @@ public partial class TsBinaryMergeWindowViewModel : ViewModelBase, IModalDialogV
 
         item.WriteRangeText = FormatWriteRange(join.AppendOffset, item.FileSize);
         item.StatusText = string.Format(
-            LocalizationManager.Instance.String_TsBinaryMerge_Row_Matched,
+            join.RequiresPidRemap
+                ? LocalizationManager.Instance.String_TsBinaryMerge_Row_MatchedRemapped
+                : LocalizationManager.Instance.String_TsBinaryMerge_Row_Matched,
             Files[join.PreviousSourceIndex].FileName);
     }
 

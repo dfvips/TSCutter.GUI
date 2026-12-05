@@ -5,9 +5,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
+using TSCutter.GUI.Models.TransportStream.Analysis;
 using TSCutter.GUI.Models.TransportStream.Processing;
 using TSCutter.GUI.Services.TransportStream.Analysis;
 using TSCutter.GUI.Utils.Files;
@@ -29,6 +31,10 @@ internal sealed class TsBinaryMergeService
     private const int CopyBufferBytes = 4 * 1024 * 1024;
     private const int AnchorBytes = AnchorPacketCount * PacketSize;
     private const int SignatureProbeBytes = SignatureProbePacketCount * PacketSize;
+    private const int MappedMediaBufferPackets = 4_096;
+    private const long TimestampWrap90k = 1L << 33;
+    private const int RemappedPsiIntervalBytes = PacketSize * 5_600;
+    private const int NullPacketPid = 0x1FFF;
 
     public async Task<TsBinaryMergeAnalysis> AnalyzeOverlapsAsync(
         IReadOnlyList<string> sourcePaths,
@@ -65,17 +71,81 @@ internal sealed class TsBinaryMergeService
         var previousSourceIndex = 0;
         long estimatedOutputBytes = snapshots[0].FileSize;
         var hasUnmatchedJoins = false;
+        var catalogCache = new Dictionary<string, TsBinaryMergeCatalog?>(
+            OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+
+        async ValueTask<TsBinaryMergeCatalog?> GetCatalogAsync(string path)
+        {
+            if (catalogCache.TryGetValue(path, out var cached))
+                return cached;
+            var catalog = await TsBinaryMergePidMapping.ReadCatalogAsync(path, cancellationToken)
+                .ConfigureAwait(false);
+            catalogCache[path] = catalog;
+            return catalog;
+        }
 
         for (var sourceIndex = 1; sourceIndex < snapshots.Count; sourceIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var previous = snapshots[previousSourceIndex];
             var current = snapshots[sourceIndex];
-            var overlapBytes = mode == TsBinaryMergeMode.ContentOverlap
-                ? await FindContentOverlapAsync(previous, current, maximumSearchBytes,
-                    sourceIndex, progressState, cancellationToken).ConfigureAwait(false)
-                : await FindOverlapAsync(previous, current, maximumSearchBytes,
+            long overlapBytes;
+            IReadOnlyDictionary<int, int>? sourcePidMap = null;
+            long pcrCorrection90k = 0;
+            long ptsCorrection90k = 0;
+
+            if (mode == TsBinaryMergeMode.ContentOverlap)
+            {
+                // 先看节目表：如果两侧媒体 PID 分配不同，逐字节模式不可能匹配，
+                // 直接走 ES 级映射可以避免在错误的搜索方向上白读整个尾部。
+                var previousCatalog = await GetCatalogAsync(previous.FilePath).ConfigureAwait(false);
+                var currentCatalog = await GetCatalogAsync(current.FilePath).ConfigureAwait(false);
+                var pidMap = previousCatalog is not null && currentCatalog is not null
+                    ? TsBinaryMergePidMapping.BuildMap(previousCatalog, currentCatalog)
+                    : null;
+                var layoutDiffers = pidMap is not null &&
+                                    pidMap.Any(item => item.Key != item.Value);
+                overlapBytes = 0;
+
+                if (layoutDiffers)
+                {
+                    var mapped = await FindPidMappedContentOverlapAsync(
+                        previous, current, maximumSearchBytes, sourceIndex, progressState,
+                        previousCatalog!, currentCatalog!, cancellationToken).ConfigureAwait(false);
+                    if (mapped is { } match)
+                    {
+                        overlapBytes = match.AppendOffset;
+                        sourcePidMap = match.SourcePidMap;
+                        pcrCorrection90k = match.PcrCorrection90k;
+                        ptsCorrection90k = match.PtsCorrection90k;
+                    }
+                }
+                else
+                {
+                    overlapBytes = await FindContentOverlapAsync(previous, current, maximumSearchBytes,
+                        sourceIndex, progressState, cancellationToken).ConfigureAwait(false);
+                    if (overlapBytes == 0 && pidMap is not null)
+                    {
+                        // PID 相同但空包、PSI 或适配字段不同，逐字节模式会失配；
+                        // 再用同一份映射做 ES 级回退。
+                        var mapped = await FindPidMappedContentOverlapAsync(
+                            previous, current, maximumSearchBytes, sourceIndex, progressState,
+                            previousCatalog!, currentCatalog!, cancellationToken).ConfigureAwait(false);
+                        if (mapped is { } match)
+                        {
+                            overlapBytes = match.AppendOffset;
+                            sourcePidMap = match.SourcePidMap;
+                            pcrCorrection90k = match.PcrCorrection90k;
+                            ptsCorrection90k = match.PtsCorrection90k;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                overlapBytes = await FindOverlapAsync(previous, current, maximumSearchBytes,
                     sourceIndex, progressState, cancellationToken).ConfigureAwait(false);
+            }
 
             var hasReliableOverlap = overlapBytes >= AnchorBytes;
             var fullyContained = hasReliableOverlap && overlapBytes == current.FileSize;
@@ -86,7 +156,10 @@ internal sealed class TsBinaryMergeService
                 OverlapBytes = overlapBytes,
                 AppendOffset = hasReliableOverlap ? overlapBytes : 0,
                 HasReliableOverlap = hasReliableOverlap,
-                IsFullyContained = fullyContained
+                IsFullyContained = fullyContained,
+                SourcePidMap = sourcePidMap,
+                PcrCorrection90k = pcrCorrection90k,
+                PtsCorrection90k = ptsCorrection90k
             };
             joins.Add(join);
             estimatedOutputBytes += current.FileSize - join.AppendOffset;
@@ -102,14 +175,71 @@ internal sealed class TsBinaryMergeService
         foreach (var snapshot in snapshots)
             EnsureSourceUnchanged(snapshot);
 
+        IReadOnlyList<TsBinaryMergePsiSection>? outputPsiSections = null;
+        if (joins.Any(join => join.RequiresPidRemap))
+        {
+            var firstCatalog = await GetCatalogAsync(snapshots[0].FilePath).ConfigureAwait(false);
+            if (firstCatalog is not null)
+                outputPsiSections = BuildOutputPsiSections(firstCatalog);
+        }
+
         return new TsBinaryMergeAnalysis
         {
             Mode = mode,
             Sources = snapshots,
             Joins = joins,
             EstimatedOutputBytes = estimatedOutputBytes,
-            HasUnmatchedJoins = hasUnmatchedJoins
+            HasUnmatchedJoins = hasUnmatchedJoins,
+            OutputPsiSections = outputPsiSections
         };
+    }
+
+    private static IReadOnlyList<TsBinaryMergePsiSection>? BuildOutputPsiSections(
+        TsBinaryMergeCatalog catalog)
+    {
+        if (catalog.Programs.Count == 0 ||
+            catalog.Programs.Any(program =>
+                program.PmtPid is < 0 or >= NullPacketPid ||
+                program.PcrPid is < 0 or >= NullPacketPid ||
+                program.Tracks.Any(track => track.Pid is < 0 or >= NullPacketPid)))
+            return null;
+        try
+        {
+            var sections = new List<TsBinaryMergePsiSection>(catalog.Programs.Count + 1)
+            {
+                new(0, TsPsiSectionBuilder.BuildPat(
+                    catalog.TransportStreamId,
+                    (byte)((catalog.PatVersion + 1) & 0x1F),
+                    catalog.Programs
+                        .Select(program => new TsPsiSectionBuilder.PatProgram(
+                            program.ProgramNumber, program.PmtPid))
+                        .ToArray()))
+            };
+            foreach (var program in catalog.Programs)
+            {
+                var pmt = TsPsiSectionBuilder.BuildPmt(
+                    program.ProgramNumber,
+                    (byte)((program.PmtVersion + 1) & 0x1F),
+                    program.PcrPid,
+                    program.ProgramDescriptors,
+                    program.Tracks
+                        .Select(track => new TsPsiSectionBuilder.PmtStream(
+                            track.Pid,
+                            new TsStreamDefinition
+                            {
+                                StreamType = track.StreamType,
+                                Descriptors = track.Descriptors
+                            }))
+                        .ToArray());
+                sections.Add(new TsBinaryMergePsiSection(program.PmtPid, pmt));
+            }
+            return sections;
+        }
+        catch (TsFilterException)
+        {
+            // 节目表过大等无法重建的情况不阻止媒体合并，后续文件自己的 PSI 仍会被丢弃。
+            return null;
+        }
     }
 
     public async Task<TsBinaryMergeResult> MergeAsync(
@@ -140,10 +270,45 @@ internal sealed class TsBinaryMergeService
         }
 
         var appendOffsets = new long[sourcePaths.Count];
+        var pidMaps = new Dictionary<int, int>?[sourcePaths.Count];
+        var pcrCorrections = new long[sourcePaths.Count];
+        var ptsCorrections = new long[sourcePaths.Count];
         if (analysis is not null)
         {
             foreach (var join in analysis.Joins)
+            {
                 appendOffsets[join.SourceIndex] = join.HasReliableOverlap ? join.AppendOffset : 0;
+                if (!join.HasReliableOverlap || join.SourcePidMap is not { Count: > 0 } sourceMap)
+                    continue;
+
+                var composed = new Dictionary<int, int>(sourceMap);
+                var previousIndex = join.PreviousSourceIndex;
+                var previousMap = previousIndex >= 0 && previousIndex < pidMaps.Length
+                    ? pidMaps[previousIndex]
+                    : null;
+                if (previousMap is not null)
+                {
+                    // 多文件链式合并时，把当前文件先映射到前一文件，再映射到输出布局。
+                    var chained = new Dictionary<int, int>(composed.Count);
+                    foreach (var (sourcePid, previousPid) in composed)
+                    {
+                        if (previousMap.TryGetValue(previousPid, out var outputPid))
+                            chained[sourcePid] = outputPid;
+                    }
+                    composed = chained;
+                }
+                if (composed.Count == 0)
+                    continue;
+                pidMaps[join.SourceIndex] = composed;
+                pcrCorrections[join.SourceIndex] = join.PcrCorrection90k +
+                    (previousIndex > 0 && previousIndex < pcrCorrections.Length
+                        ? pcrCorrections[previousIndex]
+                        : 0);
+                ptsCorrections[join.SourceIndex] = join.PtsCorrection90k +
+                    (previousIndex > 0 && previousIndex < ptsCorrections.Length
+                        ? ptsCorrections[previousIndex]
+                        : 0);
+            }
         }
 
         var totalBytes = snapshots
@@ -154,10 +319,17 @@ internal sealed class TsBinaryMergeService
         var stopwatch = Stopwatch.StartNew();
         var temporaryPath = BuildTemporaryPath(fullOutputPath);
         var buffer = ArrayPool<byte>.Shared.Rent(CopyBufferBytes);
-        var continuity = analysis?.Mode == TsBinaryMergeMode.ContentOverlap
+        var continuity = analysis is not null &&
+                         (analysis.Mode == TsBinaryMergeMode.ContentOverlap ||
+                          analysis.Joins.Any(join => join.RequiresPidRemap))
             ? new ContinuityRewriter()
             : null;
+        var outputPsiTables = analysis?.OutputPsiSections?
+            .Select(section => (section.Pid, section.Data))
+            .ToArray();
+        var psiContinuity = new int[0x2000];
         long processedBytes = 0;
+        long writtenBytes = 0;
         var lastProgressTimestamp = Stopwatch.GetTimestamp();
 
         try
@@ -177,6 +349,22 @@ internal sealed class TsBinaryMergeService
                              buffer.Length,
                              FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
+                async Task WriteOutputPsiAsync()
+                {
+                    if (outputPsiTables is not { Length: > 0 } || continuity is null)
+                        return;
+                    // 后续文件自己的 PAT/PMT 会随 PID 重映射一起丢弃；周期性写入
+                    // 以首个文件节目结构重建的节目表，避免长文件后段无法重新解析。
+                    var packets = TsProgramTablePacketizer.Create(
+                        outputPsiTables,
+                        TsPacketLayout.FromPacketOffset(PacketSize, 0),
+                        0,
+                        psiContinuity);
+                    continuity.Rewrite(packets);
+                    await output.WriteAsync(packets, cancellationToken).ConfigureAwait(false);
+                    writtenBytes += packets.Length;
+                }
+
                 for (var sourceIndex = 0; sourceIndex < snapshots.Count; sourceIndex++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -189,53 +377,152 @@ internal sealed class TsBinaryMergeService
                         .ConfigureAwait(false);
 
                     var startOffset = appendOffsets[sourceIndex];
+                    var pidMap = pidMaps[sourceIndex];
+                    var pcrCorrection = pcrCorrections[sourceIndex];
+                    var ptsCorrection = ptsCorrections[sourceIndex];
                     continuity?.BeginSource();
                     source.Position = startOffset;
                     var remaining = snapshot.FileSize - startOffset;
-                    while (remaining > 0)
+
+                    if (pidMap is null)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var requested = (int)Math.Min(buffer.Length, remaining);
-                        int bytesRead;
-                        if (continuity is null)
+                        while (remaining > 0)
                         {
-                            bytesRead = await source.ReadAsync(
-                                buffer.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var requested = (int)Math.Min(buffer.Length, remaining);
+                            int bytesRead;
+                            if (continuity is null)
+                            {
+                                bytesRead = await source.ReadAsync(
+                                    buffer.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                requested = (int)AlignDown(requested);
+                                await source.ReadExactlyAsync(
+                                    buffer.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
+                                bytesRead = requested;
+                            }
+                            if (bytesRead <= 0)
+                                throw new TsBinaryMergeException(
+                                    TsBinaryMergeErrorCode.SourceChanged,
+                                    snapshot.FilePath);
+
+                            continuity?.Rewrite(buffer.AsSpan(0, bytesRead));
+                            await output.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken)
+                                .ConfigureAwait(false);
+                            writtenBytes += bytesRead;
+                            processedBytes += bytesRead;
+                            remaining -= bytesRead;
+
+                            ReportWritingProgress(sourceIndex);
                         }
-                        else
+                    }
+                    else
+                    {
+                        var filtered = ArrayPool<byte>.Shared.Rent(CopyBufferBytes);
+                        var bytesSincePsi = 0;
+                        try
                         {
-                            requested = (int)AlignDown(requested);
-                            await source.ReadExactlyAsync(
-                                buffer.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
-                            bytesRead = requested;
+                            if (remaining > 0)
+                                await WriteOutputPsiAsync();
+                            while (remaining > 0)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                var requested = (int)AlignDown(Math.Min(buffer.Length, remaining));
+                                if (requested <= 0)
+                                    break;
+                                await source.ReadExactlyAsync(
+                                    buffer.AsMemory(0, requested), cancellationToken).ConfigureAwait(false);
+
+                                var kept = 0;
+                                for (var packetOffset = 0; packetOffset < requested; packetOffset += PacketSize)
+                                {
+                                    var packet = buffer.AsSpan(packetOffset, PacketSize);
+                                    if (!TsPacketParser.TryParse(packet, out var info))
+                                        throw new TsBinaryMergeException(
+                                            TsBinaryMergeErrorCode.InvalidPacketStructure,
+                                            snapshot.FilePath);
+
+                                    if (info.Pid == NullPacketPid)
+                                    {
+                                        packet.CopyTo(filtered.AsSpan(kept, PacketSize));
+                                        kept += PacketSize;
+                                        continue;
+                                    }
+                                    if (!pidMap.TryGetValue(info.Pid, out var targetPid))
+                                        continue;
+
+                                    var rewritten = filtered.AsSpan(kept, PacketSize);
+                                    packet.CopyTo(rewritten);
+                                    rewritten[1] = (byte)((rewritten[1] & 0xE0) | (targetPid >> 8));
+                                    rewritten[2] = (byte)targetPid;
+                                    // PES 时间戳与 PCR 都只在附加文件尾部生效，接缝后的
+                                    // 时间轴因此与前一文件保持连续。
+                                    if (ptsCorrection != 0 && info.PayloadStart)
+                                        TsTimestampFieldCodec.RewritePesTimestamps(rewritten, ptsCorrection);
+                                    if (pcrCorrection != 0 && info.HasPcr)
+                                        TsTimestampFieldCodec.RewritePcr(rewritten, pcrCorrection);
+                                    kept += PacketSize;
+                                }
+
+                                if (kept > 0)
+                                {
+                                    continuity?.Rewrite(filtered.AsSpan(0, kept));
+                                    // 按包边界切片写出，并在每片之间插入节目表；直接写整块
+                                    // 会让 PSI 只在 4MB 读缓冲边界出现，间隔过长。
+                                    var writeOffset = 0;
+                                    while (writeOffset < kept)
+                                    {
+                                        var slice = Math.Min(
+                                            kept - writeOffset,
+                                            RemappedPsiIntervalBytes - bytesSincePsi);
+                                        slice -= slice % PacketSize;
+                                        if (slice <= 0)
+                                            slice = kept - writeOffset;
+                                        await output.WriteAsync(
+                                            filtered.AsMemory(writeOffset, slice), cancellationToken)
+                                            .ConfigureAwait(false);
+                                        writtenBytes += slice;
+                                        bytesSincePsi += slice;
+                                        writeOffset += slice;
+                                        if (bytesSincePsi >= RemappedPsiIntervalBytes)
+                                        {
+                                            await WriteOutputPsiAsync();
+                                            bytesSincePsi = 0;
+                                        }
+                                    }
+                                }
+
+                                processedBytes += requested;
+                                remaining -= requested;
+                                ReportWritingProgress(sourceIndex);
+                            }
                         }
-                        if (bytesRead <= 0)
-                            throw new TsBinaryMergeException(
-                                TsBinaryMergeErrorCode.SourceChanged,
-                                snapshot.FilePath);
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(filtered);
+                        }
+                    }
 
-                        continuity?.Rewrite(buffer.AsSpan(0, bytesRead));
-                        await output.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken)
-                            .ConfigureAwait(false);
-                        processedBytes += bytesRead;
-                        remaining -= bytesRead;
+                    EnsureSourceUnchanged(snapshot);
 
+                    void ReportWritingProgress(int currentSourceIndex)
+                    {
                         var now = Stopwatch.GetTimestamp();
                         if (Stopwatch.GetElapsedTime(lastProgressTimestamp, now) < TimeSpan.FromMilliseconds(100) &&
                             processedBytes < totalBytes)
-                            continue;
+                            return;
                         lastProgressTimestamp = now;
                         progress?.Report(new TsBinaryMergeProgress(
                             TsBinaryMergeProgressPhase.Writing,
-                            sourceIndex,
+                            currentSourceIndex,
                             snapshots.Count,
                             processedBytes,
                             totalBytes,
                             processedBytes / Math.Max(0.001, stopwatch.Elapsed.TotalSeconds),
                             totalBytes > 0 ? processedBytes * 100.0 / totalBytes : 100));
                     }
-
-                    EnsureSourceUnchanged(snapshot);
                 }
 
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -253,7 +540,7 @@ internal sealed class TsBinaryMergeService
             return new TsBinaryMergeResult
             {
                 OutputPath = fullOutputPath,
-                OutputBytes = totalBytes,
+                OutputBytes = writtenBytes,
                 SourceCount = snapshots.Count,
                 RemovedOverlapBytes = removedOverlapBytes,
                 UnmatchedJoinCount = unmatchedJoinCount,
@@ -498,6 +785,478 @@ internal sealed class TsBinaryMergeService
             ArrayPool<byte>.Shared.Return(anchorBuffer);
             ArrayPool<byte>.Shared.Return(scanBuffer);
             ArrayPool<byte>.Shared.Return(compareBuffer);
+        }
+    }
+
+    private readonly record struct ContentOverlapMatch(
+        long AppendOffset,
+        IReadOnlyDictionary<int, int> SourcePidMap,
+        long PcrCorrection90k,
+        long PtsCorrection90k);
+
+    private readonly record struct PidMappedVerification(
+        long AppendOffset,
+        long PcrCorrection90k,
+        long PtsCorrection90k);
+
+    private readonly record struct MappedAnchor(
+        long Offset,
+        int Length,
+        ulong Hash,
+        int Score);
+
+    private readonly record struct MappedMediaPacket(
+        long Offset,
+        int Pid,
+        bool PayloadStart,
+        bool TransportError,
+        int ScramblingControl,
+        ReadOnlyMemory<byte> Es,
+        ulong EsHash,
+        long? Pts,
+        long? Dts,
+        long? Pcr)
+    {
+        public int EsLength => Es.Length;
+    }
+
+    private static async Task<ContentOverlapMatch?> FindPidMappedContentOverlapAsync(
+        TsBinaryMergeSourceSnapshot previous,
+        TsBinaryMergeSourceSnapshot current,
+        long maximumSearchBytes,
+        int sourceIndex,
+        AnalysisProgressState progress,
+        TsBinaryMergeCatalog previousCatalog,
+        TsBinaryMergeCatalog currentCatalog,
+        CancellationToken cancellationToken)
+    {
+        var pidMap = TsBinaryMergePidMapping.BuildMap(previousCatalog, currentCatalog);
+        if (pidMap is null || pidMap.Count == 0)
+            return null;
+
+        var searchBytes = AlignDown(Math.Min(maximumSearchBytes, previous.FileSize));
+        if (searchBytes < AnchorBytes)
+            return null;
+
+        await using var previousStream = MediaFileUtil.OpenRead(
+            previous.FilePath,
+            ScanPacketCount * PacketSize,
+            FileOptions.Asynchronous | FileOptions.RandomAccess);
+        await using var currentStream = MediaFileUtil.OpenRead(
+            current.FilePath,
+            ScanPacketCount * PacketSize,
+            FileOptions.Asynchronous | FileOptions.RandomAccess);
+
+        // 与逐字节模式保持相同的探测位置：先跳过录制程序可能插入的文件头，
+        // 短重叠时再退回文件开头。
+        foreach (var probeBytes in new[] { ContentProbeBytes, ContentProbeBytes * 4, 0 })
+        {
+            var probeOffset = AlignDown(probeBytes);
+            if (current.FileSize - probeOffset < AnchorBytes)
+                continue;
+            var match = await FindPidMappedContentOverlapAtOffsetAsync(
+                previous, current, maximumSearchBytes, probeOffset, sourceIndex, progress,
+                pidMap, previousStream.SafeFileHandle, currentStream.SafeFileHandle,
+                cancellationToken).ConfigureAwait(false);
+            if (match is not null)
+                return match;
+        }
+        return null;
+    }
+
+    private static async Task<ContentOverlapMatch?> FindPidMappedContentOverlapAtOffsetAsync(
+        TsBinaryMergeSourceSnapshot previous,
+        TsBinaryMergeSourceSnapshot current,
+        long maximumSearchBytes,
+        long probeOffset,
+        int sourceIndex,
+        AnalysisProgressState progress,
+        IReadOnlyDictionary<int, int> pidMap,
+        SafeFileHandle previousHandle,
+        SafeFileHandle currentHandle,
+        CancellationToken cancellationToken)
+    {
+        var searchBytes = AlignDown(Math.Min(maximumSearchBytes, previous.FileSize));
+        if (searchBytes < AnchorBytes || current.FileSize - probeOffset < AnchorBytes)
+            return null;
+
+        var targetPids = pidMap.Values.ToHashSet();
+        var sourcePids = pidMap.Keys.ToHashSet();
+        var probePacketCount = (int)Math.Min(
+            SignatureProbePacketCount,
+            (current.FileSize - probeOffset) / PacketSize);
+        if (probePacketCount <= 0)
+            return null;
+
+        var probeLength = probePacketCount * PacketSize;
+        var probeBuffer = ArrayPool<byte>.Shared.Rent(probeLength);
+        MappedAnchor? anchor = null;
+        try
+        {
+            await ReadExactlyAtAsync(
+                currentHandle,
+                probeBuffer.AsMemory(0, probeLength),
+                probeOffset,
+                cancellationToken).ConfigureAwait(false);
+            progress.AddBytes(probeLength);
+
+            for (var index = 0; index < probePacketCount; index++)
+            {
+                var packet = probeBuffer.AsSpan(index * PacketSize, PacketSize);
+                if (!TsPacketParser.TryParse(packet, out var info) ||
+                    info.TransportError || info.ScramblingControl != 0 ||
+                    !sourcePids.Contains(info.Pid) ||
+                    !TryGetElementaryPayloadRange(packet, info, out var esOffset, out var esLength))
+                    continue;
+
+                var score = esLength + (info.PayloadStart ? 0 : 10_000);
+                if (anchor is not null && score <= anchor.Value.Score)
+                    continue;
+                anchor = new MappedAnchor(
+                    probeOffset + index * PacketSize,
+                    esLength,
+                    ComputePayloadHash(packet.Slice(esOffset, esLength)),
+                    score);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(probeBuffer);
+        }
+
+        if (anchor is null)
+            return null;
+
+        var candidateLower = AlignUp(Math.Max(previous.FileSize - searchBytes, 0));
+        if (candidateLower > previous.FileSize - AnchorBytes)
+            return null;
+
+        using var scanReader = new MappedMediaPacketReader(
+            previousHandle, candidateLower, previous.FileSize, targetPids, progress);
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var candidate = await scanReader.ReadNextAsync(cancellationToken).ConfigureAwait(false);
+            if (candidate is null)
+                break;
+
+            if (candidate.Value.EsLength == anchor.Value.Length &&
+                candidate.Value.EsHash == anchor.Value.Hash)
+            {
+                var verified = await VerifyPidMappedOverlapAsync(
+                    previousHandle, currentHandle, candidate.Value.Offset, anchor.Value.Offset,
+                    previous.FileSize, current.FileSize, pidMap, targetPids, sourcePids,
+                    sourceIndex, progress, cancellationToken).ConfigureAwait(false);
+                if (verified is not null)
+                {
+                    return new ContentOverlapMatch(
+                        verified.Value.AppendOffset, pidMap,
+                        verified.Value.PcrCorrection90k, verified.Value.PtsCorrection90k);
+                }
+            }
+
+            progress.ReportSearch(
+                sourceIndex,
+                scanReader.Position - candidateLower,
+                previous.FileSize - candidateLower);
+        }
+
+        return null;
+    }
+
+    private static async Task<PidMappedVerification?> VerifyPidMappedOverlapAsync(
+        SafeFileHandle previousHandle,
+        SafeFileHandle currentHandle,
+        long previousOffset,
+        long currentOffset,
+        long previousFileSize,
+        long currentFileSize,
+        IReadOnlyDictionary<int, int> pidMap,
+        HashSet<int> targetPids,
+        HashSet<int> sourcePids,
+        int sourceIndex,
+        AnalysisProgressState progress,
+        CancellationToken cancellationToken)
+    {
+        using var previousReader = new MappedMediaPacketReader(
+            previousHandle, previousOffset, previousFileSize, targetPids, progress);
+        using var currentReader = new MappedMediaPacketReader(
+            currentHandle, currentOffset, currentFileSize, sourcePids, progress);
+
+        long? pcrCorrection = null;
+        long? ptsCorrection = null;
+        var hasPtsPair = false;
+        try
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var previous = await previousReader.ReadNextAsync(cancellationToken).ConfigureAwait(false);
+                if (previous is null)
+                    break;
+                var current = await currentReader.ReadNextAsync(cancellationToken).ConfigureAwait(false);
+                if (current is null)
+                    return null;
+
+                if (!MappedPacketsCorrespond(
+                        previous.Value, current.Value, pidMap,
+                        ref pcrCorrection, ref ptsCorrection, ref hasPtsPair))
+                    return null;
+
+                progress.ReportVerification(
+                    sourceIndex,
+                    previousReader.Position - previousOffset,
+                    previousFileSize - previousOffset);
+            }
+        }
+        finally
+        {
+            // 读取器在 Dispose 时归还缓冲；验证失败时同样确保及时释放。
+        }
+
+        // 不同 PID 的录制必须至少有一个 PES 时间戳可对照，否则无法确认接缝后的
+        // 时间轴仍然连续，宁可放弃匹配也不盲目拼接。
+        if (!hasPtsPair)
+            return null;
+
+        // 前一文件结束后，当前文件的下一个媒体包就是真正需要追加的新内容。
+        // 位于其前面的 PSI/空包不会参与输出，裁剪点直接落在该包边界。
+        var next = await currentReader.ReadNextAsync(cancellationToken).ConfigureAwait(false);
+        var appendOffset = next?.Offset ?? currentFileSize;
+        if (appendOffset < AnchorBytes || appendOffset > currentFileSize)
+            return null;
+
+        return new PidMappedVerification(
+            appendOffset,
+            pcrCorrection ?? 0,
+            ptsCorrection ?? 0);
+    }
+
+    private static bool MappedPacketsCorrespond(
+        MappedMediaPacket previous,
+        MappedMediaPacket current,
+        IReadOnlyDictionary<int, int> pidMap,
+        ref long? pcrCorrection,
+        ref long? ptsCorrection,
+        ref bool hasPtsPair)
+    {
+        if (!pidMap.TryGetValue(current.Pid, out var targetPid) || targetPid != previous.Pid)
+            return false;
+        if (previous.PayloadStart != current.PayloadStart)
+            return false;
+        if (previous.TransportError || current.TransportError ||
+            previous.ScramblingControl != 0 || current.ScramblingControl != 0)
+            return false;
+        if (previous.EsLength != current.EsLength ||
+            previous.EsHash != current.EsHash ||
+            !previous.Es.Span.SequenceEqual(current.Es.Span))
+            return false;
+
+        if (previous.Pts is { } previousPts && current.Pts is { } currentPts)
+        {
+            hasPtsPair = true;
+            var delta = NormalizeTimestampDelta(previousPts - currentPts);
+            if (ptsCorrection is null)
+                ptsCorrection = delta;
+            else if (ptsCorrection.Value != delta)
+                return false;
+        }
+        else if (previous.Pts is not null || current.Pts is not null)
+        {
+            return false;
+        }
+
+        if (previous.Dts is { } previousDts && current.Dts is { } currentDts)
+        {
+            if (NormalizeTimestampDelta(previousDts - currentDts) !=
+                NormalizeTimestampDelta(previous.Pts!.Value - current.Pts!.Value))
+                return false;
+        }
+        else if (previous.Dts is not null || current.Dts is not null)
+        {
+            return false;
+        }
+
+        if (previous.Pcr is { } previousPcr && current.Pcr is { } currentPcr)
+        {
+            // 两个录制工具的 PCR 插入节奏可能不同，不能用逐包 PCR 差值作为匹配条件。
+            // 记录离接缝最近的一次差值，输出时只对后续 PCR 施加固定校正。
+            pcrCorrection = NormalizeTimestampDelta(previousPcr - currentPcr);
+        }
+        return true;
+    }
+
+    private static long NormalizeTimestampDelta(long delta)
+    {
+        delta %= TimestampWrap90k;
+        if (delta >= TimestampWrap90k / 2)
+            delta -= TimestampWrap90k;
+        else if (delta < -TimestampWrap90k / 2)
+            delta += TimestampWrap90k;
+        return delta;
+    }
+
+    private static bool TryGetElementaryPayloadRange(
+        ReadOnlySpan<byte> packet,
+        TsPacketInfo info,
+        out int esOffset,
+        out int esLength)
+    {
+        esOffset = 0;
+        esLength = 0;
+        if (!info.HasPayload)
+            return false;
+        var payloadOffset = info.PayloadOffset;
+        var payloadLength = PacketSize - payloadOffset;
+        if (payloadLength <= 0)
+            return false;
+
+        if (!info.PayloadStart)
+        {
+            esOffset = payloadOffset;
+            esLength = payloadLength;
+            return true;
+        }
+
+        // 仅接受完整位于当前包内的 MPEG-2 PES 头；无法确认边界的包不参与 ES 匹配。
+        if (payloadLength < 9 ||
+            packet[payloadOffset] != 0 ||
+            packet[payloadOffset + 1] != 0 ||
+            packet[payloadOffset + 2] != 1)
+            return false;
+        var headerLength = 9 + packet[payloadOffset + 8];
+        if (headerLength > payloadLength)
+            return false;
+        esOffset = payloadOffset + headerLength;
+        esLength = payloadLength - headerLength;
+        return esLength > 0;
+    }
+
+    private static ulong ComputePayloadHash(ReadOnlySpan<byte> payload)
+    {
+        var hash = 0x9E3779B185EBCA87UL ^ (uint)payload.Length;
+        while (payload.Length >= 8)
+        {
+            hash ^= BinaryPrimitives.ReadUInt64LittleEndian(payload);
+            hash = BitOperations.RotateLeft(hash * 0xC2B2AE3D27D4EB4FUL, 31);
+            payload = payload[8..];
+        }
+        ulong tail = 0;
+        for (var index = 0; index < payload.Length; index++)
+            tail |= (ulong)payload[index] << (index * 8);
+        hash ^= tail;
+        hash *= 0x165667B19E3779F9UL;
+        hash ^= hash >> 29;
+        return hash;
+    }
+
+    private sealed class MappedMediaPacketReader : IDisposable
+    {
+        private readonly SafeFileHandle _handle;
+        private readonly long _fileSize;
+        private readonly HashSet<int> _pids;
+        private readonly AnalysisProgressState? _progress;
+        private readonly byte[] _buffer = ArrayPool<byte>.Shared.Rent(MappedMediaBufferPackets * PacketSize);
+        private long _nextReadOffset;
+        private long _bufferFileOffset;
+        private int _packetCount;
+        private int _packetIndex;
+        private bool _disposed;
+
+        public MappedMediaPacketReader(
+            SafeFileHandle handle,
+            long startOffset,
+            long fileSize,
+            HashSet<int> pids,
+            AnalysisProgressState? progress)
+        {
+            _handle = handle;
+            _fileSize = fileSize;
+            _pids = pids;
+            _progress = progress;
+            _nextReadOffset = AlignUp(startOffset);
+            _bufferFileOffset = _nextReadOffset;
+        }
+
+        public long Position => _bufferFileOffset + _packetIndex * PacketSize;
+
+        public async ValueTask<MappedMediaPacket?> ReadNextAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                while (_packetIndex < _packetCount)
+                {
+                    var packetOffsetInBuffer = _packetIndex * PacketSize;
+                    var packetOffset = _bufferFileOffset + packetOffsetInBuffer;
+                    var packet = _buffer.AsSpan(packetOffsetInBuffer, PacketSize);
+                    _packetIndex++;
+
+                    if (!TsPacketParser.TryParse(packet, out var info) ||
+                        !_pids.Contains(info.Pid) ||
+                        !TryGetElementaryPayloadRange(packet, info, out var esOffset, out var esLength))
+                        continue;
+
+                    long? pts = null;
+                    long? dts = null;
+                    if (info.PayloadStart &&
+                        TsTimestampFieldCodec.TryLocatePesTimestamps(packet, out var ptsOffset, out var dtsOffset))
+                    {
+                        pts = TsTimestampFieldCodec.ReadPesTimestamp(packet[ptsOffset..(ptsOffset + 5)]);
+                        if (dtsOffset >= 0)
+                            dts = TsTimestampFieldCodec.ReadPesTimestamp(packet[dtsOffset..(dtsOffset + 5)]);
+                    }
+                    long? pcr = null;
+                    if (TsTimestampFieldCodec.TryReadPcr(packet, out var rawPcr, out _, out _))
+                        pcr = rawPcr;
+
+                    var elementary = packet.Slice(esOffset, esLength);
+                    return new MappedMediaPacket(
+                        packetOffset,
+                        info.Pid,
+                        info.PayloadStart,
+                        info.TransportError,
+                        info.ScramblingControl,
+                        _buffer.AsMemory(packetOffsetInBuffer + esOffset, esLength),
+                        ComputePayloadHash(elementary),
+                        pts,
+                        dts,
+                        pcr);
+                }
+
+                if (!await RefillAsync(cancellationToken).ConfigureAwait(false))
+                    return null;
+            }
+        }
+
+        private async ValueTask<bool> RefillAsync(CancellationToken cancellationToken)
+        {
+            if (_nextReadOffset >= _fileSize)
+                return false;
+            var remaining = _fileSize - _nextReadOffset;
+            var readLength = (int)Math.Min(MappedMediaBufferPackets * PacketSize, remaining);
+            readLength -= readLength % PacketSize;
+            if (readLength <= 0)
+                return false;
+
+            await ReadExactlyAtAsync(
+                _handle,
+                _buffer.AsMemory(0, readLength),
+                _nextReadOffset,
+                cancellationToken).ConfigureAwait(false);
+            _progress?.AddBytes(readLength);
+            _bufferFileOffset = _nextReadOffset;
+            _packetCount = readLength / PacketSize;
+            _packetIndex = 0;
+            _nextReadOffset += readLength;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            ArrayPool<byte>.Shared.Return(_buffer);
         }
     }
 
